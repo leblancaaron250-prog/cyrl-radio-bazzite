@@ -69,6 +69,7 @@ def load_config() -> dict:
         "WHISPER_MODEL":      "small",
         "AUDIO_DEVICE":       "1",
         "FREQUENCY":          "122.300",
+        "WHISPER_COMPUTE":    "int8",
         "VAD_THRESHOLD":      "0.35",
         "SILENCE_SECONDS":    "1.5",
         "MIN_SPEECH_SECONDS": "0.8",
@@ -168,8 +169,20 @@ except Exception as e:
     VAD_AVAILABLE = False
 
 log.info(f"Loading Whisper model '{WHISPER_MODEL_NAME}'…")
-import whisper as _whisper
-_whisper_model = _whisper.load_model(WHISPER_MODEL_NAME)
+try:
+    from faster_whisper import WhisperModel as _FWModel
+    _whisper_model = _FWModel(
+        WHISPER_MODEL_NAME, device="cpu",
+        compute_type=CFG.get("WHISPER_COMPUTE", "int8"),
+    )
+    WHISPER_BACKEND = "faster-whisper"
+except ImportError:
+    log.warning("faster-whisper not installed — falling back to slower openai-whisper. "
+                "Install with: python -m pip install faster-whisper")
+    import whisper as _whisper
+    _whisper_model = _whisper.load_model(WHISPER_MODEL_NAME)
+    WHISPER_BACKEND = "openai-whisper"
+log.info(f"Whisper backend: {WHISPER_BACKEND}")
 log.info("Whisper ready — listening for transmissions")
 
 # ── Aviation NLP tables ───────────────────────────────────────────────────────
@@ -373,6 +386,27 @@ def classify_intent(text: str) -> str:
     if d > a: return "departure"
     return "unknown"
 
+# ── Tunable scoring (edited in Admin → Radio Listener; polled from the Worker) ─
+SCORING = {
+    "registration": 0.35, "callsign": 0.20, "intent": 0.20, "distance": 0.15,
+    "runway": 0.10, "aircraft_type": 0.05, "bearing": 0.05, "known_prefix": 0.10,
+    "adsb_boost": 0.25, "min_post": 0.30,
+}
+
+def refresh_scoring():
+    """Fetch scoring weights from the Worker. Keeps current values on any failure."""
+    try:
+        r = requests.get(f"{WORKER_URL}/radio-scoring", timeout=8)
+        if r.status_code != 200:
+            return
+        data = r.json()
+        changed = {k: float(data[k]) for k in SCORING if k in data and float(data[k]) != SCORING[k]}
+        if changed:
+            SCORING.update(changed)
+            log.info(f"Scoring weights updated from Admin: {changed}")
+    except Exception as e:
+        log.debug(f"scoring refresh failed: {e}")
+
 def parse_transmission(transcript: str) -> dict:
     result = {
         "registration": None, "callsign": None, "intent": "unknown",
@@ -396,18 +430,19 @@ def parse_transmission(transcript: str) -> dict:
             result["bearing"] = bearing
             break
 
+    W = SCORING
     score = 0.0
-    if result["registration"]: score += 0.35
-    elif result["callsign"]:   score += 0.20
-    if result["intent"] != "unknown": score += 0.20
-    if result["distance_nm"] is not None: score += 0.15
-    if result["runway"]:   score += 0.10
-    if result["aircraft_type"]: score += 0.05
-    if result["bearing"]:  score += 0.05
+    if result["registration"]: score += W["registration"]
+    elif result["callsign"]:   score += W["callsign"]
+    if result["intent"] != "unknown": score += W["intent"]
+    if result["distance_nm"] is not None: score += W["distance"]
+    if result["runway"]:   score += W["runway"]
+    if result["aircraft_type"]: score += W["aircraft_type"]
+    if result["bearing"]:  score += W["bearing"]
     if result["callsign"]:
         p3, p2 = result["callsign"][:3], result["callsign"][:2]
         if p3 in KNOWN_CALLSIGN_PREFIXES or p2 in KNOWN_CALLSIGN_PREFIXES:
-            score += 0.10
+            score += W["known_prefix"]
 
     result["confidence"] = min(round(score, 3), 1.0)
     return result
@@ -433,7 +468,7 @@ def adsb_crossref(parsed: dict) -> dict:
         if (reg and ac_reg == reg.replace("-","").upper()) or \
            (callsign and ac_flight.startswith(callsign[:4].upper())):
             parsed["adsb_confirmed"] = True
-            parsed["confidence"] = min(parsed["confidence"] + 0.25, 1.0)
+            parsed["confidence"] = min(parsed["confidence"] + SCORING["adsb_boost"], 1.0)
             if ac.get("alt_baro") is not None:
                 parsed["adsb_altitude_ft"] = ac["alt_baro"]
             if ac.get("gs") is not None:
@@ -493,27 +528,45 @@ def transcribe_wav_segments(wav_path: str) -> list:
     roger"). Word-level timestamps let us split the transcript at any
     inter-word pause >= SEGMENT_GAP_SECS, so each side of the exchange is
     parsed, scored and reported as its own transmission."""
+    words = []
     try:
-        result = _whisper_model.transcribe(
-            wav_path, language="en",
-            initial_prompt=WHISPER_PROMPT,
-            temperature=0.0,
-            condition_on_previous_text=False,
-            fp16=False,
-            word_timestamps=True,
-        )
+        if WHISPER_BACKEND == "faster-whisper":
+            seg_iter, _info = _whisper_model.transcribe(
+                wav_path, language="en",
+                initial_prompt=WHISPER_PROMPT,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                word_timestamps=True,
+                beam_size=5,
+            )
+            full_text = []
+            for seg in seg_iter:
+                full_text.append(seg.text)
+                for w in (seg.words or []):
+                    txt = (w.word or "").strip()
+                    if txt:
+                        words.append((float(w.start), float(w.end), txt))
+            text = " ".join(t.strip() for t in full_text).strip()
+        else:
+            result = _whisper_model.transcribe(
+                wav_path, language="en",
+                initial_prompt=WHISPER_PROMPT,
+                temperature=0.0,
+                condition_on_previous_text=False,
+                fp16=False,
+                word_timestamps=True,
+            )
+            for seg in result.get("segments", []):
+                for w in seg.get("words", []):
+                    txt = (w.get("word") or "").strip()
+                    if txt:
+                        words.append((float(w.get("start", 0.0)), float(w.get("end", 0.0)), txt))
+            text = result.get("text", "").strip()
     except Exception as e:
         log.error(f"Whisper error: {e}")
         return []
-    words = []
-    for seg in result.get("segments", []):
-        for w in seg.get("words", []):
-            txt = (w.get("word") or "").strip()
-            if txt:
-                words.append((float(w.get("start", 0.0)), float(w.get("end", 0.0)), txt))
     if not words:
         # No word timings available — fall back to the whole-clip text
-        text = result.get("text", "").strip()
         return [text] if text else []
     groups = [[words[0]]]
     for prev, cur in zip(words, words[1:]):
@@ -743,10 +796,10 @@ def process_clip(audio: np.ndarray):
                 f"adsb={parsed['adsb_confirmed']}"
             )
             log_transmission(parsed, ts_utc)
-            if parsed["confidence"] >= 0.3:
+            if parsed["confidence"] >= SCORING["min_post"]:
                 post_to_worker(parsed, ts_utc)
             else:
-                log.info(f"Confidence {parsed['confidence']:.2f} < 0.30 — not posting")
+                log.info(f"Confidence {parsed['confidence']:.2f} < {SCORING['min_post']:.2f} — not posting")
     finally:
         try:
             os.unlink(wav_path)
@@ -772,7 +825,7 @@ def _heartbeat_loop():
                 json={
                     "platform": "windows" if IS_WINDOWS else "linux",
                     "hostname": hostname,
-                    "model":    WHISPER_MODEL_NAME,
+                    "model":    f"{WHISPER_MODEL_NAME} ({WHISPER_BACKEND})",
                 },
                 headers={"X-Radio-Secret": WORKER_SECRET},
                 timeout=10,
@@ -782,6 +835,7 @@ def _heartbeat_loop():
                 warned_401 = True
         except requests.RequestException as e:
             log.debug(f"heartbeat post failed: {e}")
+        refresh_scoring()
         time.sleep(HEARTBEAT_INTERVAL)
 
 def start_heartbeat_thread():
@@ -828,6 +882,7 @@ def main():
         f"{'='*55}"
     )
 
+    refresh_scoring()
     start_heartbeat_thread()
 
     consecutive_errors = 0

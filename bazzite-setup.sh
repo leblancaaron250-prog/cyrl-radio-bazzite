@@ -16,7 +16,7 @@
 #    • Python 3 + pip (system)
 #    • PortAudio (audio I/O library for sounddevice)
 #    • FFmpeg (audio format support)
-#    • openai-whisper, sounddevice, torch, scipy, requests, numpy (pip)
+#    • faster-whisper, sounddevice, torch, scipy, requests, numpy (pip)
 #    • Silero VAD model (auto-downloads on first run)
 #    • cyrl-radio systemd user service (no root needed for service)
 #    • /etc/cyrl-pi/config  (you fill in WORKER_SECRET)
@@ -147,7 +147,7 @@ info "Installing to ~/.local (user pip, no root required)"
 python3 -m pip install --upgrade pip --quiet
 
 PIP_PKGS=(
-    "openai-whisper"
+    "faster-whisper"
     "sounddevice"
     "scipy"
     "requests"
@@ -190,9 +190,9 @@ header "Pre-downloading Whisper model"
 WHISPER_MODEL="${WHISPER_MODEL:-small}"
 info "Downloading Whisper '$WHISPER_MODEL' model — this may take a few minutes..."
 python3 - <<PYEOF || warn "Whisper pre-download failed — will retry on first run"
-import whisper
+from faster_whisper import WhisperModel
 print(f"Downloading Whisper model: ${WHISPER_MODEL}")
-m = whisper.load_model("${WHISPER_MODEL}")
+m = WhisperModel("${WHISPER_MODEL}", device="cpu", compute_type="int8")
 print("Whisper model ready.")
 PYEOF
 

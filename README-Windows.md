@@ -70,7 +70,7 @@ REM PyTorch CPU build (required before other packages)
 python -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu
 
 REM Remaining packages
-python -m pip install openai-whisper sounddevice scipy requests numpy
+python -m pip install faster-whisper sounddevice scipy requests numpy
 ```
 
 PowerShell is equivalent; just replace `REM` with `#`.
@@ -213,3 +213,18 @@ Or install as a Windows service using [NSSM](https://nssm.cc/) if it must run wi
 ## Verified against
 
 - Windows 10/11 with Python 3.10+ and the CPU-only PyTorch wheel.
+
+## Switch to faster-whisper (existing installs)
+
+faster-whisper runs the same Whisper models (including `medium`) several times faster on CPU, with near-identical accuracy when `WHISPER_COMPUTE=int8` (the default). Existing installs only need:
+
+```bat
+python update.py
+python -m pip install faster-whisper
+```
+
+The first run downloads the converted model once. If faster-whisper is missing, the listener falls back to the older openai-whisper and logs a warning. Linux/Bazzite: run `python3 -m pip install --user faster-whisper` and restart the listener.
+
+## Tuning confidence scoring
+
+The confidence score is a sum of weights for what the parser extracted (registration, intent, distance, runway, and so on). The weights and the minimum score needed to post are editable in Admin, under Radio Listener, Parser Scoring. The listener picks up changes within about a minute, with no restart.

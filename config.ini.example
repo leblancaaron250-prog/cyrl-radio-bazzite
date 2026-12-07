@@ -11,6 +11,10 @@ WORKER_SECRET=REPLACE_ME
 ; Whisper model: base (fastest), small (recommended), medium (most accurate)
 WHISPER_MODEL=small
 
+; faster-whisper precision. int8 = fastest on CPU with near-identical accuracy.
+; (Requires: python -m pip install faster-whisper)
+WHISPER_COMPUTE=int8
+
 ; Audio device index — run: python -c "import sounddevice; print(sounddevice.query_devices())"
 AUDIO_DEVICE=1
 
