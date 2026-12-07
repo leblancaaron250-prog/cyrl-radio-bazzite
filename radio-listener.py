@@ -393,6 +393,85 @@ SCORING = {
     "adsb_boost": 0.25, "min_post": 0.30,
 }
 
+# ── Voice vocabulary (editable in Admin) ──────────────────────────────────────
+VOCAB_EXTRA = ""          # extra words appended to the Whisper prompt
+VOCAB_REPLACE = []        # [(compiled regex, replacement)]
+CLIPS_DIR = Path(__file__).resolve().parent / "clips"
+SAVE_CLIPS = str(CFG.get("SAVE_CLIPS", "true")).lower() in ("1", "true", "yes", "on")
+MAX_CLIPS = int(CFG.get("MAX_CLIPS", 1500))
+
+def refresh_vocab():
+    """Fetch extra prompt words and replacement rules from the Worker."""
+    global VOCAB_EXTRA, VOCAB_REPLACE
+    try:
+        r = requests.get(f"{WORKER_URL}/radio-vocab", timeout=8)
+        if r.status_code != 200:
+            return
+        d = r.json()
+        words = (d.get("prompt_words") or "").strip()
+        auto = ", ".join(d.get("auto_words") or [])
+        extra = ", ".join(x for x in (words, auto) if x)
+        rules = []
+        for item in d.get("replacements") or []:
+            src, dst = (item.get("from") or "").strip(), (item.get("to") or "").strip()
+            if src and dst:
+                rules.append((re.compile(r"\b" + re.escape(src) + r"\b", re.IGNORECASE), dst))
+        if extra != VOCAB_EXTRA or len(rules) != len(VOCAB_REPLACE):
+            log.info(f"Vocabulary updated from Admin: {len(extra)} chars of prompt words, {len(rules)} replacement rules")
+        VOCAB_EXTRA, VOCAB_REPLACE = extra, rules
+    except Exception as e:
+        log.debug(f"vocab refresh failed: {e}")
+
+def apply_replacements(text: str) -> str:
+    for rx, dst in VOCAB_REPLACE:
+        text = rx.sub(dst, text)
+    return text
+
+def current_prompt() -> str:
+    """Base prompt plus Admin vocabulary. Whisper only reads roughly the last 224 tokens, so keep the tail."""
+    full = WHISPER_PROMPT + (", " + VOCAB_EXTRA if VOCAB_EXTRA else "")
+    return full[-700:]
+
+def save_clip(wav_path: str, ts_utc: str, transcripts: list):
+    """Keep the audio and what was heard, so corrected clips can later be used to fine-tune the model."""
+    if not SAVE_CLIPS:
+        return
+    try:
+        CLIPS_DIR.mkdir(exist_ok=True)
+        stem = re.sub(r"[^0-9A-Za-z]", "", ts_utc)[:20]
+        import shutil
+        shutil.copyfile(wav_path, CLIPS_DIR / f"{stem}.wav")
+        (CLIPS_DIR / f"{stem}.json").write_text(json.dumps({"ts": ts_utc, "heard": transcripts}, indent=1))
+        old = sorted(CLIPS_DIR.glob("*.wav"))
+        for f in old[:-MAX_CLIPS]:
+            f.unlink(missing_ok=True)
+            f.with_suffix(".json").unlink(missing_ok=True)
+    except Exception as e:
+        log.debug(f"clip save failed: {e}")
+
+_seen_corrections = set()
+def sync_corrections():
+    """Pull Admin corrections and write them next to the saved clips (clips/<stem>.json -> 'corrected')."""
+    if not SAVE_CLIPS or not WORKER_SECRET:
+        return
+    try:
+        r = requests.get(f"{WORKER_URL}/radio-correction", headers={"X-Radio-Secret": WORKER_SECRET}, timeout=10)
+        if r.status_code != 200:
+            return
+        for c in r.json():
+            ident = (c.get("ts"), c.get("heard"), c.get("corrected"))
+            if ident in _seen_corrections or not c.get("ts"):
+                continue
+            _seen_corrections.add(ident)
+            stem = re.sub(r"[^0-9A-Za-z]", "", c["ts"])[:20]
+            meta = CLIPS_DIR / f"{stem}.json"
+            if meta.exists():
+                d = json.loads(meta.read_text())
+                d.setdefault("corrected", []).append({"heard": c.get("heard"), "text": c.get("corrected")})
+                meta.write_text(json.dumps(d, indent=1))
+    except Exception as e:
+        log.debug(f"correction sync failed: {e}")
+
 def refresh_scoring():
     """Fetch scoring weights from the Worker. Keeps current values on any failure."""
     try:
@@ -540,7 +619,7 @@ def transcribe_wav_segments(wav_path: str) -> list:
             samples = pcm.astype(np.float32) / (32768.0 if pcm.dtype == np.int16 else 1.0)
             seg_iter, _info = _whisper_model.transcribe(
                 samples, language="en",
-                initial_prompt=WHISPER_PROMPT,
+                initial_prompt=current_prompt(),
                 temperature=0.0,
                 condition_on_previous_text=False,
                 word_timestamps=True,
@@ -560,7 +639,7 @@ def transcribe_wav_segments(wav_path: str) -> list:
         else:
             result = _whisper_model.transcribe(
                 wav_path, language="en",
-                initial_prompt=WHISPER_PROMPT,
+                initial_prompt=current_prompt(),
                 temperature=0.0,
                 condition_on_previous_text=False,
                 fp16=False,
@@ -577,7 +656,7 @@ def transcribe_wav_segments(wav_path: str) -> list:
         return []
     if not words:
         # No word timings available — fall back to the whole-clip text
-        return [text] if text else []
+        return [apply_replacements(text)] if text else []
     groups = [[words[0]]]
     for prev, cur in zip(words, words[1:]):
         if cur[0] - prev[1] >= SEGMENT_GAP_SECS:
@@ -586,7 +665,7 @@ def transcribe_wav_segments(wav_path: str) -> list:
             groups[-1].append(cur)
     segments = []
     for g in groups:
-        txt = re.sub(r"\s+", " ", " ".join(w[2] for w in g)).strip(" ,.-")
+        txt = apply_replacements(re.sub(r"\s+", " ", " ".join(w[2] for w in g)).strip(" ,.-"))
         if txt:
             segments.append(txt)
     return segments
@@ -793,6 +872,7 @@ def process_clip(audio: np.ndarray):
         if not segments:
             log.info("Empty transcript — skipping")
             return
+        save_clip(wav_path, ts_utc, segments)
         if len(segments) > 1:
             log.info(f"Exchange detected — {len(segments)} separate transmissions in this clip")
         for i, transcript in enumerate(segments, 1):
@@ -846,6 +926,8 @@ def _heartbeat_loop():
         except requests.RequestException as e:
             log.debug(f"heartbeat post failed: {e}")
         refresh_scoring()
+        refresh_vocab()
+        sync_corrections()
         time.sleep(HEARTBEAT_INTERVAL)
 
 def start_heartbeat_thread():
@@ -893,6 +975,7 @@ def main():
     )
 
     refresh_scoring()
+    refresh_vocab()
     start_heartbeat_thread()
 
     consecutive_errors = 0

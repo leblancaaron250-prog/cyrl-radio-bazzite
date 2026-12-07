@@ -40,3 +40,9 @@ DUMP1090_URL=http://127.0.0.1:8080/data/aircraft.json
 
 ; Log directory (default: %LOCALAPPDATA%\cyrl-radio\logs)
 ; LOG_DIR=C:\cyrl-radio\logs
+
+# Keep each transcribed clip (audio + what was heard) in a "clips" folder so corrected
+# transcripts from Admin can later be used to fine-tune the model. Oldest are deleted
+# once MAX_CLIPS is reached (about 300 KB per clip).
+SAVE_CLIPS=true
+MAX_CLIPS=1500
