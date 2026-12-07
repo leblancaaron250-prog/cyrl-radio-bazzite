@@ -531,8 +531,15 @@ def transcribe_wav_segments(wav_path: str) -> list:
     words = []
     try:
         if WHISPER_BACKEND == "faster-whisper":
+            # Pass samples directly: faster-whisper would otherwise decode the WAV with
+            # PyAV, which fails on some installs ("open() got an unexpected keyword
+            # argument 'metadata_errors'"). Our clip is already 16 kHz mono.
+            sr, pcm = wav_io.read(wav_path)
+            if pcm.ndim > 1:
+                pcm = pcm.mean(axis=1)
+            samples = pcm.astype(np.float32) / (32768.0 if pcm.dtype == np.int16 else 1.0)
             seg_iter, _info = _whisper_model.transcribe(
-                wav_path, language="en",
+                samples, language="en",
                 initial_prompt=WHISPER_PROMPT,
                 temperature=0.0,
                 condition_on_previous_text=False,
@@ -541,6 +548,9 @@ def transcribe_wav_segments(wav_path: str) -> list:
             )
             full_text = []
             for seg in seg_iter:
+                # Drop looping/hallucinated output (repeated phrases) and likely non-speech
+                if seg.compression_ratio > 2.4 or (seg.no_speech_prob > 0.8 and seg.avg_logprob < -1.0):
+                    continue
                 full_text.append(seg.text)
                 for w in (seg.words or []):
                     txt = (w.word or "").strip()
