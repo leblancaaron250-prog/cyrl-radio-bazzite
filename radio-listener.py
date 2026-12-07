@@ -409,8 +409,8 @@ def refresh_vocab():
             return
         d = r.json()
         words = (d.get("prompt_words") or "").strip()
-        auto = ", ".join(d.get("auto_words") or [])
-        extra = ", ".join(x for x in (words, auto) if x)
+        auto = ", ".join(d.get("auto_words") or [])[:200]   # registrations: capped so they don't crowd out the rest
+        extra = ", ".join(x for x in (auto, words) if x)   # your own words last, so they are never trimmed
         rules = []
         for item in d.get("replacements") or []:
             src, dst = (item.get("from") or "").strip(), (item.get("to") or "").strip()
