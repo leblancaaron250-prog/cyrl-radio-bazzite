@@ -784,17 +784,18 @@ def record_transmission() -> Optional[np.ndarray]:
 
     capture_rate = SAMPLE_RATE
 
-    def _open(channels: int, rate: int):
-        return sd.InputStream(
-            samplerate=rate, channels=channels, dtype="int16",
-            device=device, blocksize=int(rate * 0.1),
-            latency="low",   # PipeWire handles this gracefully
-        )
+    def _open(dev, channels: int, rate: int, latency):
+        kw = dict(samplerate=rate, channels=channels, dtype="int16",
+                  device=dev, blocksize=int(rate * 0.1))
+        if latency is not None:
+            kw["latency"] = latency
+        return sd.InputStream(**kw)
 
-    # Some drivers refuse mono-only input (-9998 "Invalid number of channels") or
-    # refuse 16 kHz (-9997 "Invalid sample rate", common with raw ALSA hardware
-    # devices on Linux). Retry with stereo and/or the device's native rate, then mix
-    # down to mono and resample to 16 kHz so all downstream code stays unchanged.
+    # Raw ALSA devices can be picky. PortAudio often reports "Invalid sample rate"
+    # (-9997) when the real problem is the requested buffer/latency, or a channel
+    # count the hardware lacks. Try combinations of rate, channels and latency, then
+    # fall back to the system default input. Audio is mixed to mono and resampled to
+    # 16 kHz afterwards so all downstream code is unchanged.
     stream_channels = 1
     stream_ctx = None
     last_err = None
@@ -802,18 +803,28 @@ def record_transmission() -> Optional[np.ndarray]:
         native = int(sd.query_devices(device, kind="input")["default_samplerate"])
     except Exception:
         native = 48000
-    for rate in dict.fromkeys([SAMPLE_RATE, native, 48000, 44100]):
-        for ch in (1, 2):
-            try:
-                stream_ctx = _open(ch, rate)
-                stream_channels, capture_rate = ch, rate
+    rates = list(dict.fromkeys([SAMPLE_RATE, native, 48000, 44100]))
+    for dev in ([device] + ([None] if device is not None else [])):
+        for rate in rates:
+            for ch in (1, 2):
+                for lat in (None, "low", "high"):
+                    try:
+                        stream_ctx = _open(dev, ch, rate, lat)
+                        device, stream_channels, capture_rate = dev, ch, rate
+                        break
+                    except sd.PortAudioError as e:
+                        last_err = e
+                if stream_ctx is not None:
+                    break
+            if stream_ctx is not None:
                 break
-            except sd.PortAudioError as e:
-                last_err = e
         if stream_ctx is not None:
             break
+        log.warning(f"Could not open audio device {dev}: {last_err}")
     if stream_ctx is None:
         raise last_err
+    if device is None:
+        log.warning("Configured AUDIO_DEVICE failed - using the system default input instead")
     if capture_rate != SAMPLE_RATE:
         log.warning(f"Device does not support {SAMPLE_RATE} Hz - capturing at {capture_rate} Hz and resampling")
     from math import gcd
