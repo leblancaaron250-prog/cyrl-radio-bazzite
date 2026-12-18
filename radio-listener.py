@@ -782,38 +782,59 @@ def record_transmission() -> Optional[np.ndarray]:
     # Windows: avoid WDM-KS (no blocking-read support)
     device = resolve_windows_device(AUDIO_DEVICE_IDX)
 
-    def _open(channels: int):
+    capture_rate = SAMPLE_RATE
+
+    def _open(channels: int, rate: int):
         return sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=channels, dtype="int16",
-            device=device, blocksize=CHUNK_FRAMES,
+            samplerate=rate, channels=channels, dtype="int16",
+            device=device, blocksize=int(rate * 0.1),
             latency="low",   # PipeWire handles this gracefully
         )
 
-    # Some Windows drivers (WASAPI shared mode) refuse mono-only input opens
-    # with PaErrorCode -9998 "Invalid number of channels". Retry stereo and
-    # mix down to mono so all downstream code stays mono.
+    # Some drivers refuse mono-only input (-9998 "Invalid number of channels") or
+    # refuse 16 kHz (-9997 "Invalid sample rate", common with raw ALSA hardware
+    # devices on Linux). Retry with stereo and/or the device's native rate, then mix
+    # down to mono and resample to 16 kHz so all downstream code stays unchanged.
     stream_channels = 1
+    stream_ctx = None
+    last_err = None
     try:
-        stream_ctx = _open(1)
-    except sd.PortAudioError as e:
-        if "channels" in str(e).lower() or "-9998" in str(e):
-            log.warning(f"Device refused mono input ({e}) — opening 2ch and mixing down to mono")
-            stream_ctx = _open(2)
-            stream_channels = 2
-        else:
-            raise
+        native = int(sd.query_devices(device, kind="input")["default_samplerate"])
+    except Exception:
+        native = 48000
+    for rate in dict.fromkeys([SAMPLE_RATE, native, 48000, 44100]):
+        for ch in (1, 2):
+            try:
+                stream_ctx = _open(ch, rate)
+                stream_channels, capture_rate = ch, rate
+                break
+            except sd.PortAudioError as e:
+                last_err = e
+        if stream_ctx is not None:
+            break
+    if stream_ctx is None:
+        raise last_err
+    if capture_rate != SAMPLE_RATE:
+        log.warning(f"Device does not support {SAMPLE_RATE} Hz - capturing at {capture_rate} Hz and resampling")
+    from math import gcd
+    from scipy.signal import resample_poly
+    _g = gcd(SAMPLE_RATE, capture_rate)
+    _up, _down = SAMPLE_RATE // _g, capture_rate // _g
 
     with stream_ctx as stream:
         log.info(
             f"Listening for transmissions on device {device} "
-            f"({stream_channels}ch, {SAMPLE_RATE} Hz) — waiting for speech..."
+            f"({stream_channels}ch, {capture_rate} Hz) — waiting for speech..."
         )
         while True:
-            chunk, _ = stream.read(CHUNK_FRAMES)
+            chunk, _ = stream.read(int(capture_rate * 0.1))
             if stream_channels == 2:
-                chunk = chunk.astype(np.float32).mean(axis=1).astype(np.int16)
+                chunk = chunk.astype(np.float32).mean(axis=1)
             else:
-                chunk = chunk.flatten()
+                chunk = chunk.flatten().astype(np.float32)
+            if capture_rate != SAMPLE_RATE:
+                chunk = resample_poly(chunk, _up, _down)
+            chunk = np.clip(chunk, -32768, 32767).astype(np.int16)
 
             if VAD_AVAILABLE:
                 # Silero VAD only accepts exactly 512-sample windows at 16 kHz
