@@ -42,6 +42,8 @@ header()  { echo -e "\n${BOLD}${CYAN}══ $* ══${NC}\n"; }
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 INSTALL_DIR="$HOME/.local/opt/cyrl-radio"
+VENV_DIR="$INSTALL_DIR/venv"
+PY="$VENV_DIR/bin/python"
 CONFIG_FILE="/etc/cyrl-pi/config"
 LOG_DIR="$HOME/.local/share/cyrl-radio/logs"
 SERVICE_DIR="$HOME/.config/systemd/user"
@@ -85,7 +87,7 @@ fi
 header "Installing system packages"
 
 SYS_PKGS_FEDORA="python3 python3-pip portaudio portaudio-devel ffmpeg gcc python3-devel"
-SYS_PKGS_DEBIAN="python3 python3-pip portaudio19-dev ffmpeg build-essential python3-dev"
+SYS_PKGS_DEBIAN="python3 python3-pip python3-venv portaudio19-dev ffmpeg build-essential python3-dev"
 
 install_via_apt() {
     info "Installing via apt (Linux Mint / Debian / Ubuntu)..."
@@ -139,79 +141,19 @@ else
     warn "Debian/Mint: portaudio19-dev build-essential python3-pip ffmpeg"
 fi
 
-# ── Python packages ───────────────────────────────────────────────────────────
-header "Installing Python packages"
-info "Installing to ~/.local (user pip, no root required)"
-
-# Upgrade pip first
-python3 -m pip install --upgrade pip --quiet
-
-PIP_PKGS=(
-    "faster-whisper"
-    "sounddevice"
-    "scipy"
-    "requests"
-    "numpy"
-)
-
-# Torch — CPU-only is fine for a laptop running Whisper small/base
-# CPU install is much smaller (~200 MB vs ~2 GB for CUDA)
-info "Installing PyTorch (CPU-only — appropriate for laptop use)..."
-python3 -m pip install --upgrade \
-    torch torchaudio \
-    --index-url https://download.pytorch.org/whl/cpu \
-    --quiet && ok "PyTorch installed" || {
-    warn "CPU-only torch install failed — trying standard index..."
-    python3 -m pip install torch torchaudio --quiet
-}
-
-info "Installing audio/ML packages..."
-python3 -m pip install --upgrade "${PIP_PKGS[@]}" --quiet && ok "Python packages installed"
-
-# ── Pre-download Silero VAD model ─────────────────────────────────────────────
-header "Pre-downloading Silero VAD model"
-info "This runs once — ~10 MB download"
-python3 - <<'PYEOF' || warn "Silero VAD pre-download failed — will retry on first run"
-import torch
-print("Downloading Silero VAD...")
-model, utils = torch.hub.load(
-    repo_or_dir='snakers4/silero-vad',
-    model='silero_vad',
-    force_reload=False,
-    onnx=False,
-    verbose=False,
-    trust_repo=True,
-)
-print("Silero VAD ready.")
-PYEOF
-
-# ── Pre-download Whisper model ────────────────────────────────────────────────
-header "Pre-downloading Whisper model"
-WHISPER_MODEL="${WHISPER_MODEL:-small}"
-info "Downloading Whisper '$WHISPER_MODEL' model — this may take a few minutes..."
-python3 - <<PYEOF || warn "Whisper pre-download failed — will retry on first run"
-from faster_whisper import WhisperModel
-print(f"Downloading Whisper model: ${WHISPER_MODEL}")
-m = WhisperModel("${WHISPER_MODEL}", device="cpu", compute_type="int8")
-print("Whisper model ready.")
-PYEOF
-
-# ── Install listener script ───────────────────────────────────────────────────
-header "Installing radio listener"
-mkdir -p "$INSTALL_DIR"
-mkdir -p "$LOG_DIR"
-
-if [[ -f "$SCRIPT_SRC" ]]; then
-    cp "$SCRIPT_SRC" "$INSTALL_DIR/radio-listener.py"
-    chmod +x "$INSTALL_DIR/radio-listener.py"
-    ok "Copied radio-listener.py → $INSTALL_DIR/"
-else
-    warn "radio-listener.py not found next to setup script."
-    warn "Download it and copy to: $INSTALL_DIR/radio-listener.py"
-fi
-
 # ── Write config file ─────────────────────────────────────────────────────────
 header "Writing config"
+
+# If an earlier manual attempt created the config as a FOLDER, replace it with a file.
+if [[ -d "$CONFIG_FILE" ]]; then
+    if sudo rmdir "$CONFIG_FILE" 2>/dev/null; then
+        warn "$CONFIG_FILE was an empty folder - removed it so a file can be created"
+    else
+        err "$CONFIG_FILE is a folder that is not empty. Move its contents out, then run:"
+        err "  sudo rm -r $CONFIG_FILE   and re-run this script"
+        exit 1
+    fi
+fi
 
 if [[ -f "$CONFIG_FILE" ]]; then
     warn "$CONFIG_FILE already exists — skipping (preserving your settings)"
@@ -264,6 +206,105 @@ EOF
     warn "IMPORTANT: Edit $CONFIG_FILE and set WORKER_SECRET before starting the service"
 fi
 
+# ── Python packages ───────────────────────────────────────────────────────────
+header "Installing Python packages"
+info "Installing to ~/.local (user pip, no root required)"
+
+# Modern Debian/Ubuntu/Mint/Fedora mark the system Python as "externally managed"
+# (PEP 668), which blocks pip installs into it. A private virtual environment avoids
+# that cleanly and needs no root: everything lives in $VENV_DIR.
+mkdir -p "$INSTALL_DIR"
+if [[ ! -x "$PY" ]]; then
+    info "Creating virtual environment at $VENV_DIR ..."
+    python3 -m venv "$VENV_DIR" || {
+        err "Could not create a virtual environment. On Mint/Debian run:"
+        err "  sudo apt install python3-venv"
+        err "then re-run this script."
+        exit 1
+    }
+fi
+ok "Using $PY"
+
+# Upgrade pip first
+"$PY" -m pip install --upgrade pip --quiet
+
+PIP_PKGS=(
+    "faster-whisper"
+    "sounddevice"
+    "scipy"
+    "requests"
+    "numpy"
+)
+
+# Torch — CPU-only is fine for a laptop running Whisper small/base
+# CPU install is much smaller (~200 MB vs ~2 GB for CUDA)
+info "Installing PyTorch (CPU-only — appropriate for laptop use)..."
+"$PY" -m pip install --upgrade \
+    torch torchaudio \
+    --index-url https://download.pytorch.org/whl/cpu \
+    --quiet && ok "PyTorch installed" || {
+    warn "CPU-only torch install failed — trying standard index..."
+    "$PY" -m pip install torch torchaudio --quiet
+}
+
+info "Installing audio/ML packages..."
+"$PY" -m pip install --upgrade "${PIP_PKGS[@]}" --quiet && ok "Python packages installed"
+
+# ── Pre-download Silero VAD model ─────────────────────────────────────────────
+header "Pre-downloading Silero VAD model"
+info "This runs once — ~10 MB download"
+"$PY" - <<'PYEOF' || warn "Silero VAD pre-download failed — will retry on first run"
+import torch
+print("Downloading Silero VAD...")
+model, utils = torch.hub.load(
+    repo_or_dir='snakers4/silero-vad',
+    model='silero_vad',
+    force_reload=False,
+    onnx=False,
+    verbose=False,
+    trust_repo=True,
+)
+print("Silero VAD ready.")
+PYEOF
+
+# ── Pre-download Whisper model ────────────────────────────────────────────────
+header "Pre-downloading Whisper model"
+WHISPER_MODEL="${WHISPER_MODEL:-small}"
+info "Downloading Whisper '$WHISPER_MODEL' model — this may take a few minutes..."
+"$PY" - <<PYEOF || warn "Whisper pre-download failed — will retry on first run"
+from faster_whisper import WhisperModel
+print(f"Downloading Whisper model: ${WHISPER_MODEL}")
+m = WhisperModel("${WHISPER_MODEL}", device="cpu", compute_type="int8")
+print("Whisper model ready.")
+PYEOF
+
+# ── Install listener script ───────────────────────────────────────────────────
+header "Installing radio listener"
+mkdir -p "$INSTALL_DIR"
+mkdir -p "$LOG_DIR"
+
+if [[ -f "$SCRIPT_SRC" ]]; then
+    cp "$SCRIPT_SRC" "$INSTALL_DIR/radio-listener.py"
+    chmod +x "$INSTALL_DIR/radio-listener.py"
+    ok "Copied radio-listener.py → $INSTALL_DIR/"
+else
+    warn "radio-listener.py not found next to setup script."
+    warn "Download it and copy to: $INSTALL_DIR/radio-listener.py"
+fi
+
+# ── cyrl-python helper (runs any script with the right Python) ───────────────
+mkdir -p "$HOME/.local/bin"
+cat > "$HOME/.local/bin/cyrl-python" <<WRAP
+#!/usr/bin/env bash
+exec "$PY" "\$@"
+WRAP
+chmod +x "$HOME/.local/bin/cyrl-python"
+ok "Helper installed: cyrl-python  (use it instead of python for list-devices.py etc.)"
+case ":$PATH:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) warn "Add ~/.local/bin to PATH (log out and in, or run: export PATH=\"\$HOME/.local/bin:\$PATH\")" ;;
+esac
+
 # ── systemd user service ──────────────────────────────────────────────────────
 header "Installing systemd user service"
 mkdir -p "$SERVICE_DIR"
@@ -277,7 +318,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${HOME}/.local/bin/python3 ${INSTALL_DIR}/radio-listener.py
+ExecStart=${PY} ${INSTALL_DIR}/radio-listener.py
 Restart=on-failure
 RestartSec=15
 StandardOutput=journal
@@ -290,10 +331,6 @@ WorkingDirectory=${INSTALL_DIR}
 [Install]
 WantedBy=default.target
 EOF
-
-# Use python3 from PATH
-PYTHON_BIN=$(command -v python3)
-sed -i "s|${HOME}/.local/bin/python3|${PYTHON_BIN}|g" "$SERVICE_DIR/cyrl-radio.service"
 
 systemctl --user daemon-reload
 ok "systemd user service installed: cyrl-radio"
@@ -331,7 +368,7 @@ fi
 
 # ── Audio device detection helper ────────────────────────────────────────────
 header "Detecting audio input devices"
-python3 - <<'PYEOF'
+"$PY" - <<'PYEOF'
 try:
     import sounddevice as sd
     devices = sd.query_devices()
@@ -359,7 +396,8 @@ echo "     → Set WORKER_SECRET (from Admin panel → Pi Feeder)"
 echo "     → Set AUDIO_DEVICE (index from the list above)"
 echo ""
 echo -e "  2. ${YELLOW}Test audio input:${NC}"
-echo "     bash test-audio.sh"
+echo "     cyrl-python list-devices.py        (note your AUDIO_DEVICE number)"
+echo "     cyrl-python level-meter.py <number>"
 echo ""
 echo -e "  3. ${YELLOW}Start the listener:${NC}"
 echo "     systemctl --user start cyrl-radio"

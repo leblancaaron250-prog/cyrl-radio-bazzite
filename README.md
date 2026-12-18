@@ -34,10 +34,12 @@ On Linux Mint (and other Debian-family systems), the setup script installs these
 
 ```bash
 sudo apt update
-sudo apt install python3 python3-pip portaudio19-dev ffmpeg build-essential python3-dev
+sudo apt install python3 python3-pip python3-venv portaudio19-dev ffmpeg build-essential python3-dev
 ```
 
-Everything else (pip packages, VAD, systemd user service, config path) is unchanged.
+Python packages are installed into a private virtual environment (`~/.local/opt/cyrl-radio/venv`), because recent Mint/Debian/Ubuntu/Fedora block `pip install` into the system Python ("externally managed environment"). The setup script also installs a `cyrl-python` helper. Run the helper scripts with it, for example `cyrl-python list-devices.py`, `cyrl-python level-meter.py 0` and `cyrl-python scan-levels.py`, instead of plain `python`.
+
+The config at `/etc/cyrl-pi/config` must be a file, not a folder. The setup script creates it and fixes it if an empty folder of that name exists.
 
 ---
 
