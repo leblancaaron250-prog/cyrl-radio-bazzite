@@ -152,16 +152,26 @@ import scipy.io.wavfile as wav_io
 import requests
 
 log.info("Loading Silero VAD…")
+VAD_AVAILABLE = False
 try:
     import torch
-    vad_model, utils = torch.hub.load(
-        repo_or_dir="snakers4/silero-vad",
-        model="silero_vad",
-        force_reload=False,
-        onnx=False,
-        verbose=False,
-        trust_repo=True,
-    )
+    # Preferred: the pip 'silero-vad' package with its bundled ONNX model. Newer PyTorch
+    # releases dropped torch.jit.load, which the older torch.hub download relied on.
+    try:
+        from silero_vad import load_silero_vad
+        try:
+            vad_model = load_silero_vad(onnx=True)
+        except Exception:
+            vad_model = load_silero_vad()
+    except ImportError:
+        vad_model, utils = torch.hub.load(
+            repo_or_dir="snakers4/silero-vad",
+            model="silero_vad",
+            force_reload=False,
+            onnx=False,
+            verbose=False,
+            trust_repo=True,
+        )
     VAD_AVAILABLE = True
     log.info("Silero VAD ready")
 except Exception as e:
